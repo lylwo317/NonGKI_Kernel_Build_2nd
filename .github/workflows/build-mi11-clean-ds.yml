@@ -1,0 +1,111 @@
+name: Build Xiaomi Mi 11 Clean Droidspaces (No KSU Control)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-clean:
+    name: Mi 11 EvoX15 Clean + Droidspaces (No KSU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential ccache coccinelle cpio flex git libelf-dev libncurses-dev libssl-dev python3 zip
+
+      - name: Cache Clang r536225
+        id: cache-clang
+        uses: actions/cache@v5
+        with:
+          path: clang-custom
+          key: clang-r536225-15.0
+
+      - name: Clone Clang r536225
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth=1 -b 15.0 https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r536225.git clang-custom
+
+      - name: Clone kernel_xiaomi_venus (branch 15) and AnyKernel3
+        run: |
+          git clone --depth=1 -b 15 https://github.com/kamikaonashi/kernel_xiaomi_venus.git device_kernel
+          git clone --depth=1 -b master https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+
+      - name: Prepare clean config + Droidspaces only (NO KSU, NO clean_hook)
+        working-directory: device_kernel
+        run: |
+          set -euo pipefail
+          # Base = exact orig boot_a.img IKCONFIG minus SUSFS/REKERNEL/KSU/compiler version lines
+          grep -vE '^CONFIG_KSU|^# CONFIG_KSU' "$GITHUB_WORKSPACE/configs/venus-evox15-orig.config" \
+            > arch/arm64/configs/vendor/venus-evox15-clean_defconfig
+
+          # Apply ONLY Droidspaces cgroup.c patch (no xt_qtaguid if absent)
+          if [[ -f "net/netfilter/xt_qtaguid.c" ]]; then
+            cp "$GITHUB_WORKSPACE/Patches/Droidspaces/fix_kernel_panic_in_xt_qtaguid.cocci" ./
+            spatch --sp-file fix_kernel_panic_in_xt_qtaguid.cocci --in-place net/netfilter/xt_qtaguid.c
+          fi
+          if [[ -f "kernel/cgroup/cgroup.c" ]] && ! grep -q "kernfs_create_link" "kernel/cgroup/cgroup.c"; then
+            cp "$GITHUB_WORKSPACE/Patches/Droidspaces/fix_restore_cgroup_file_prefix_handling.cocci" ./
+            spatch --sp-file fix_restore_cgroup_file_prefix_handling.cocci --in-place kernel/cgroup/cgroup.c
+            echo "[+] cgroup.c patched."
+          fi
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2.22
+        with:
+          key: mi11-clean-ds-r536225
+          max-size: 2G
+
+      - name: Build Kernel (LLVM=1, keep RELR)
+        working-directory: device_kernel
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/clang-custom/bin:$PATH"
+          export CCACHE_COMPILERCHECK="%compiler% -dumpmachine; %compiler% -dumpversion"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_HARDLINK=true
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC="ccache clang"
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            LLVM=1
+            LLVM_IAS=1
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+          )
+
+          make "${MAKE_ARGS[@]}" vendor/venus-evox15-clean_defconfig
+          ./scripts/kconfig/merge_config.sh -O out/ -m out/.config "$GITHUB_WORKSPACE/Patches/Droidspaces/droidspaces.config"
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "=== KEY FINAL CONFIG ==="
+          grep -E '^(CONFIG_CLANG_VERSION|CONFIG_RELR|CONFIG_TOOLS_SUPPORT_RELR|CONFIG_LTO_CLANG|CONFIG_THINLTO|CONFIG_DEBUG_FS|CONFIG_KPROBES|CONFIG_PID_NS|CONFIG_IPC_NS|CONFIG_USER_NS|CONFIG_SYSVIPC|CONFIG_POSIX_MQUEUE|CONFIG_CGROUP_DEVICE|CONFIG_DEVTMPFS|CONFIG_KSU)=' out/.config || true
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image
+
+      - name: Pack AnyKernel3
+        run: |
+          set -euo pipefail
+          cp device_kernel/out/arch/arm64/boot/Image AnyKernel3/Image
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/' AnyKernel3/anykernel.sh
+          cd AnyKernel3
+          zip -r9 "$GITHUB_WORKSPACE/venus-evox15-clean-ds-no-ksu-AnyKernel3.zip" . -x ".git*" "README.md"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: venus-evox15-clean-ds-no-ksu-AnyKernel3
+          path: venus-evox15-clean-ds-no-ksu-AnyKernel3.zip
+          retention-days: 3
