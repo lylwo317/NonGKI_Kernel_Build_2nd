@@ -1,11 +1,11 @@
-name: Build Xiaomi Mi 11 Clean Droidspaces (No KSU Control)
+name: Build Xiaomi Mi 11 EvoX15 Droidspaces + KSUN + CS35L41
 
 on:
   workflow_dispatch:
 
 jobs:
-  build-clean:
-    name: Mi 11 EvoX15 Clean + Droidspaces (No KSU)
+  build-ksun-ds:
+    name: Mi 11 EvoX15 KSUN + Droidspaces + CS35L41
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
@@ -35,13 +35,26 @@ jobs:
           git clone --depth=1 -b 15 https://github.com/kamikaonashi/kernel_xiaomi_venus.git device_kernel
           git clone --depth=1 -b master https://github.com/osm0sis/AnyKernel3.git AnyKernel3
 
-      - name: Prepare clean config + Droidspaces only (NO KSU, NO clean_hook)
+      - name: Integrate KernelSU-Next (legacy, NO clean_hook.sh) + Droidspaces
         working-directory: device_kernel
         run: |
           set -euo pipefail
-          # Base = exact orig boot_a.img IKCONFIG minus SUSFS/REKERNEL/KSU/compiler version lines
+          # Base = exact orig boot_a.img IKCONFIG minus SUSFS/REKERNEL/compiler version lines
           grep -vE '^CONFIG_KSU|^# CONFIG_KSU' "$GITHUB_WORKSPACE/configs/venus-evox15-orig.config" \
-            > arch/arm64/configs/vendor/venus-evox15-clean_defconfig
+            > arch/arm64/configs/vendor/venus-evox15-ksun_defconfig
+
+          # Cleanly add KernelSU-Next legacy (source has NO existing KSU hooks, so NO clean_hook.sh)
+          curl -fsSL "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" | bash -s legacy
+
+          # Enable KSU + kprobes hooking (no manual hook patches, no SUSFS)
+          cat << 'EOF' >> arch/arm64/configs/vendor/venus-evox15-ksun_defconfig
+          CONFIG_KSU=y
+          CONFIG_KPROBES=y
+          CONFIG_KRETPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          # CONFIG_KSU_MANUAL_HOOK is not set
+          # CONFIG_KSU_SUSFS is not set
+          EOF
 
           # Apply ONLY Droidspaces cgroup.c patch (no xt_qtaguid if absent)
           if [[ -f "net/netfilter/xt_qtaguid.c" ]]; then
@@ -60,8 +73,10 @@ jobs:
           key: mi11-clean-ds-r536225
           max-size: 2G
 
-      - name: Build Kernel (LLVM=1, keep RELR)
+      - name: Build Kernel + Modules (LLVM=1, TARGET_PRODUCT=venus)
         working-directory: device_kernel
+        env:
+          TARGET_PRODUCT: venus
         run: |
           set -euo pipefail
           export PATH="$GITHUB_WORKSPACE/clang-custom/bin:$PATH"
@@ -72,6 +87,7 @@ jobs:
           MAKE_ARGS=(
             O=out
             ARCH=arm64
+            TARGET_PRODUCT=venus
             CC="ccache clang"
             CLANG_TRIPLE=aarch64-linux-gnu-
             CROSS_COMPILE=aarch64-linux-gnu-
@@ -86,19 +102,20 @@ jobs:
             STRIP=llvm-strip
           )
 
-          make "${MAKE_ARGS[@]}" vendor/venus-evox15-clean_defconfig
+          make "${MAKE_ARGS[@]}" vendor/venus-evox15-ksun_defconfig
           ./scripts/kconfig/merge_config.sh -O out/ -m out/.config "$GITHUB_WORKSPACE/Patches/Droidspaces/droidspaces.config"
           make "${MAKE_ARGS[@]}" olddefconfig
 
           echo "=== KEY FINAL CONFIG ==="
-          grep -E '^(CONFIG_CLANG_VERSION|CONFIG_RELR|CONFIG_TOOLS_SUPPORT_RELR|CONFIG_LTO_CLANG|CONFIG_THINLTO|CONFIG_DEBUG_FS|CONFIG_KPROBES|CONFIG_PID_NS|CONFIG_IPC_NS|CONFIG_USER_NS|CONFIG_SYSVIPC|CONFIG_POSIX_MQUEUE|CONFIG_CGROUP_DEVICE|CONFIG_DEVTMPFS|CONFIG_KSU)=' out/.config || true
+          grep -E '^(CONFIG_CLANG_VERSION|CONFIG_RELR|CONFIG_TOOLS_SUPPORT_RELR|CONFIG_LTO_CLANG|CONFIG_THINLTO|CONFIG_DEBUG_FS|CONFIG_KPROBES|CONFIG_KSU|CONFIG_KSU_MANUAL_HOOK|CONFIG_KSU_SUSFS|CONFIG_PID_NS|CONFIG_IPC_NS|CONFIG_USER_NS|CONFIG_SYSVIPC|CONFIG_POSIX_MQUEUE|CONFIG_CGROUP_DEVICE|CONFIG_DEVTMPFS)=' out/.config || true
 
           make -j"$(nproc)" "${MAKE_ARGS[@]}" Image modules
           rm -rf "$GITHUB_WORKSPACE/mods_out"
           make "${MAKE_ARGS[@]}" INSTALL_MOD_PATH="$GITHUB_WORKSPACE/mods_out" INSTALL_MOD_STRIP=1 modules_install
+
           echo "=== BUILT KO COUNT ==="
           find "$GITHUB_WORKSPACE/mods_out" -name '*.ko' | wc -l
-          find "$GITHUB_WORKSPACE/mods_out" -name '*.ko' | sort | head -n 40
+          test -f "$(find "$GITHUB_WORKSPACE/mods_out" -name 'cs35l41_dlkm.ko' | head -n 1)" && echo "[+] cs35l41_dlkm.ko BUILT!" || { echo "::error::cs35l41_dlkm.ko MISSING!"; exit 1; }
 
       - name: Pack AnyKernel3 and Modules
         run: |
@@ -106,20 +123,19 @@ jobs:
           cp device_kernel/out/arch/arm64/boot/Image AnyKernel3/Image
           sed -i 's/do.devicecheck=1/do.devicecheck=0/' AnyKernel3/anykernel.sh
           cd AnyKernel3
-          zip -r9 "$GITHUB_WORKSPACE/venus-evox15-clean-ds-no-ksu-AnyKernel3.zip" . -x ".git*" "README.md"
+          zip -r9 "$GITHUB_WORKSPACE/venus-evox15-ds-ksun-cs35l41-AnyKernel3.zip" . -x ".git*" "README.md"
 
-          # Flat directory of stripped .ko modules for vendor_dlkm repacking
           mkdir -p "$GITHUB_WORKSPACE/flat_modules"
           find "$GITHUB_WORKSPACE/mods_out" -name '*.ko' -exec cp -f {} "$GITHUB_WORKSPACE/flat_modules/" \;
           cd "$GITHUB_WORKSPACE/flat_modules"
-          tar -czf "$GITHUB_WORKSPACE/venus-evox15-clean-ds-modules.tar.gz" *.ko
-          ls -lh "$GITHUB_WORKSPACE/venus-evox15-clean-ds-modules.tar.gz"
+          tar -czf "$GITHUB_WORKSPACE/venus-evox15-ds-ksun-cs35l41-modules.tar.gz" *.ko
+          ls -lh "$GITHUB_WORKSPACE/venus-evox15-ds-ksun-cs35l41-modules.tar.gz"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: venus-evox15-clean-ds-no-ksu-with-modules
+          name: venus-evox15-ds-ksun-cs35l41-with-modules
           path: |
-            venus-evox15-clean-ds-no-ksu-AnyKernel3.zip
-            venus-evox15-clean-ds-modules.tar.gz
+            venus-evox15-ds-ksun-cs35l41-AnyKernel3.zip
+            venus-evox15-ds-ksun-cs35l41-modules.tar.gz
           retention-days: 3
