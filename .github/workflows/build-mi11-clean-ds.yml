@@ -93,9 +93,14 @@ jobs:
           echo "=== KEY FINAL CONFIG ==="
           grep -E '^(CONFIG_CLANG_VERSION|CONFIG_RELR|CONFIG_TOOLS_SUPPORT_RELR|CONFIG_LTO_CLANG|CONFIG_THINLTO|CONFIG_DEBUG_FS|CONFIG_KPROBES|CONFIG_PID_NS|CONFIG_IPC_NS|CONFIG_USER_NS|CONFIG_SYSVIPC|CONFIG_POSIX_MQUEUE|CONFIG_CGROUP_DEVICE|CONFIG_DEVTMPFS|CONFIG_KSU)=' out/.config || true
 
-          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image modules
+          rm -rf "$GITHUB_WORKSPACE/mods_out"
+          make "${MAKE_ARGS[@]}" INSTALL_MOD_PATH="$GITHUB_WORKSPACE/mods_out" INSTALL_MOD_STRIP=1 modules_install
+          echo "=== BUILT KO COUNT ==="
+          find "$GITHUB_WORKSPACE/mods_out" -name '*.ko' | wc -l
+          find "$GITHUB_WORKSPACE/mods_out" -name '*.ko' | sort | head -n 40
 
-      - name: Pack AnyKernel3
+      - name: Pack AnyKernel3 and Modules
         run: |
           set -euo pipefail
           cp device_kernel/out/arch/arm64/boot/Image AnyKernel3/Image
@@ -103,9 +108,18 @@ jobs:
           cd AnyKernel3
           zip -r9 "$GITHUB_WORKSPACE/venus-evox15-clean-ds-no-ksu-AnyKernel3.zip" . -x ".git*" "README.md"
 
+          # Flat directory of stripped .ko modules for vendor_dlkm repacking
+          mkdir -p "$GITHUB_WORKSPACE/flat_modules"
+          find "$GITHUB_WORKSPACE/mods_out" -name '*.ko' -exec cp -f {} "$GITHUB_WORKSPACE/flat_modules/" \;
+          cd "$GITHUB_WORKSPACE/flat_modules"
+          tar -czf "$GITHUB_WORKSPACE/venus-evox15-clean-ds-modules.tar.gz" *.ko
+          ls -lh "$GITHUB_WORKSPACE/venus-evox15-clean-ds-modules.tar.gz"
+
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: venus-evox15-clean-ds-no-ksu-AnyKernel3
-          path: venus-evox15-clean-ds-no-ksu-AnyKernel3.zip
+          name: venus-evox15-clean-ds-no-ksu-with-modules
+          path: |
+            venus-evox15-clean-ds-no-ksu-AnyKernel3.zip
+            venus-evox15-clean-ds-modules.tar.gz
           retention-days: 3
