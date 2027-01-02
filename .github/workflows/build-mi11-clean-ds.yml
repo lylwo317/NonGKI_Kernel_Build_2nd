@@ -1,11 +1,11 @@
-name: Build Xiaomi Mi 11 EvoX15 Droidspaces + KSUN + CS35L41
+name: Build Xiaomi Mi 11 EvoX15 BakaSU + SUSFS + Droidspaces + CS35L41
 
 on:
   workflow_dispatch:
 
 jobs:
-  build-ksun-ds:
-    name: Mi 11 EvoX15 KSUN + Droidspaces + CS35L41
+  build-bakasu-susfs-ds:
+    name: Mi 11 EvoX15 BakaSU + SUSFS + DS + CS35L41
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
@@ -30,33 +30,52 @@ jobs:
         run: |
           git clone --depth=1 -b 15.0 https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r536225.git clang-custom
 
-      - name: Clone kernel_xiaomi_venus (branch 15) and AnyKernel3
+      - name: Clone kernel_xiaomi_venus (branch 15), AnyKernel3, and NonGKI_Kernel_Patches
         run: |
           git clone --depth=1 -b 15 https://github.com/kamikaonashi/kernel_xiaomi_venus.git device_kernel
           git clone --depth=1 -b master https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          git clone --depth=1 -b mi_kernel https://github.com/JackA1ltman/NonGKI_Kernel_Patches.git NonGKI_Kernel_Patches
 
-      - name: Integrate KernelSU-Next (legacy, NO clean_hook.sh) + Droidspaces
+      - name: Integrate BakaSU + SUSFS 2.2 + Droidspaces (NO clean_hook.sh)
         working-directory: device_kernel
         run: |
           set -euo pipefail
-          # Base = exact orig boot_a.img IKCONFIG minus SUSFS/REKERNEL/compiler version lines
+          # Base = exact orig boot_a.img IKCONFIG minus SUSFS/REKERNEL/KSU/compiler version lines
           grep -vE '^CONFIG_KSU|^# CONFIG_KSU' "$GITHUB_WORKSPACE/configs/venus-evox15-orig.config" \
-            > arch/arm64/configs/vendor/venus-evox15-ksun_defconfig
+            > arch/arm64/configs/vendor/venus-evox15-bakasu_defconfig
 
-          # Cleanly add KernelSU-Next legacy (source has NO existing KSU hooks, so NO clean_hook.sh)
-          curl -fsSL "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" | bash -s legacy
+          # 1. Cleanly integrate BakaSU (main) - NO clean_hook.sh needed
+          curl -fsSL "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
 
-          # Enable KSU + kprobes hooking (no manual hook patches, no SUSFS)
-          cat << 'EOF' >> arch/arm64/configs/vendor/venus-evox15-ksun_defconfig
+          # 2. Apply SUSFS 5.4 patch + mi11_evox_a16 fixed patch
+          cp "$GITHUB_WORKSPACE/Patches/Patch/susfs_patch_to_5.4.patch" ./
+          patch -p1 < susfs_patch_to_5.4.patch || true
+          cp "$GITHUB_WORKSPACE/NonGKI_Kernel_Patches/mi11_evox_a16/susfs_fixed.patch" ./
+          patch -p1 < susfs_fixed.patch || true
+
+          echo "=== CHECK REJ FILES AFTER SUSFS ==="
+          find . -name '*.rej' -print -exec head -n 20 {} \; || true
+          find . -type f \( -name '*.rej' -o -name '*.orig' \) -delete
+
+          # 3. Enable BakaSU + kprobes + SUSFS options
+          cat << 'EOF' >> arch/arm64/configs/vendor/venus-evox15-bakasu_defconfig
           CONFIG_KSU=y
           CONFIG_KPROBES=y
           CONFIG_KRETPROBES=y
           CONFIG_KPROBE_EVENTS=y
-          # CONFIG_KSU_MANUAL_HOOK is not set
-          # CONFIG_KSU_SUSFS is not set
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
           EOF
 
-          # Apply ONLY Droidspaces cgroup.c patch (no xt_qtaguid if absent)
+          # 4. Apply Droidspaces cgroup.c patch
           if [[ -f "net/netfilter/xt_qtaguid.c" ]]; then
             cp "$GITHUB_WORKSPACE/Patches/Droidspaces/fix_kernel_panic_in_xt_qtaguid.cocci" ./
             spatch --sp-file fix_kernel_panic_in_xt_qtaguid.cocci --in-place net/netfilter/xt_qtaguid.c
@@ -102,12 +121,12 @@ jobs:
             STRIP=llvm-strip
           )
 
-          make "${MAKE_ARGS[@]}" vendor/venus-evox15-ksun_defconfig
+          make "${MAKE_ARGS[@]}" vendor/venus-evox15-bakasu_defconfig
           ./scripts/kconfig/merge_config.sh -O out/ -m out/.config "$GITHUB_WORKSPACE/Patches/Droidspaces/droidspaces.config"
           make "${MAKE_ARGS[@]}" olddefconfig
 
           echo "=== KEY FINAL CONFIG ==="
-          grep -E '^(CONFIG_CLANG_VERSION|CONFIG_RELR|CONFIG_TOOLS_SUPPORT_RELR|CONFIG_LTO_CLANG|CONFIG_THINLTO|CONFIG_DEBUG_FS|CONFIG_KPROBES|CONFIG_KSU|CONFIG_KSU_MANUAL_HOOK|CONFIG_KSU_SUSFS|CONFIG_PID_NS|CONFIG_IPC_NS|CONFIG_USER_NS|CONFIG_SYSVIPC|CONFIG_POSIX_MQUEUE|CONFIG_CGROUP_DEVICE|CONFIG_DEVTMPFS)=' out/.config || true
+          grep -E '^(CONFIG_CLANG_VERSION|CONFIG_RELR|CONFIG_TOOLS_SUPPORT_RELR|CONFIG_LTO_CLANG|CONFIG_THINLTO|CONFIG_DEBUG_FS|CONFIG_KPROBES|CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_PID_NS|CONFIG_IPC_NS|CONFIG_USER_NS|CONFIG_SYSVIPC|CONFIG_POSIX_MQUEUE|CONFIG_CGROUP_DEVICE|CONFIG_DEVTMPFS)=' out/.config || true
 
           make -j"$(nproc)" "${MAKE_ARGS[@]}" Image modules
           rm -rf "$GITHUB_WORKSPACE/mods_out"
@@ -123,19 +142,19 @@ jobs:
           cp device_kernel/out/arch/arm64/boot/Image AnyKernel3/Image
           sed -i 's/do.devicecheck=1/do.devicecheck=0/' AnyKernel3/anykernel.sh
           cd AnyKernel3
-          zip -r9 "$GITHUB_WORKSPACE/venus-evox15-ds-ksun-cs35l41-AnyKernel3.zip" . -x ".git*" "README.md"
+          zip -r9 "$GITHUB_WORKSPACE/venus-evox15-bakasu-susfs-ds-cs35l41-AnyKernel3.zip" . -x ".git*" "README.md"
 
           mkdir -p "$GITHUB_WORKSPACE/flat_modules"
           find "$GITHUB_WORKSPACE/mods_out" -name '*.ko' -exec cp -f {} "$GITHUB_WORKSPACE/flat_modules/" \;
           cd "$GITHUB_WORKSPACE/flat_modules"
-          tar -czf "$GITHUB_WORKSPACE/venus-evox15-ds-ksun-cs35l41-modules.tar.gz" *.ko
-          ls -lh "$GITHUB_WORKSPACE/venus-evox15-ds-ksun-cs35l41-modules.tar.gz"
+          tar -czf "$GITHUB_WORKSPACE/venus-evox15-bakasu-susfs-ds-cs35l41-modules.tar.gz" *.ko
+          ls -lh "$GITHUB_WORKSPACE/venus-evox15-bakasu-susfs-ds-cs35l41-modules.tar.gz"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: venus-evox15-ds-ksun-cs35l41-with-modules
+          name: venus-evox15-bakasu-susfs-ds-cs35l41-with-modules
           path: |
-            venus-evox15-ds-ksun-cs35l41-AnyKernel3.zip
-            venus-evox15-ds-ksun-cs35l41-modules.tar.gz
+            venus-evox15-bakasu-susfs-ds-cs35l41-AnyKernel3.zip
+            venus-evox15-bakasu-susfs-ds-cs35l41-modules.tar.gz
           retention-days: 3
